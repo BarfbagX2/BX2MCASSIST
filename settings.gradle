@@ -1,0 +1,202 @@
+package com.example.actionrpgqol.client;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+
+import java.util.List;
+
+/**
+ * Action-RPG style "lock-on" camera assist.
+ *
+ * While {@link KeyMappingHandler#LOCK_ON_KEY} is held, this scans for the nearest valid
+ * {@link LivingEntity} in front of the player and smoothly rotates the player's view
+ * toward it every tick, rather than snapping instantly. This is purely a client-side
+ * rendering/input convenience — it only calls {@code setYRot}/{@code setXRot} on the
+ * local player, exactly like normal mouse-look would.
+ */
+@Mod.EventBusSubscriber(value = Dist.CLIENT)
+public final class CameraTrackingHandler {
+
+    /** Maximum distance, in blocks, that a target may be acquired from. */
+    private static final double LOCK_ON_RADIUS = 6.0D;
+
+    /** Half-angle (degrees), measured from the player's look vector, defining the acquisition cone. */
+    private static final double LOCK_ON_FOV_DEGREES = 60.0D;
+
+    /**
+     * Interpolation factor applied per tick (0.0-1.0). Lower values produce a slower,
+     * more "cinematic" camera pan; higher values snap closer to instantly.
+     * Tune this to taste — 0.15-0.25 feels like most modern action-RPG lock-on cameras.
+     */
+    private static float cameraLerpSpeed = 0.18F;
+
+    /** Fractional height (0 = bottom, 1 = top) of the target's bounding box to aim at. */
+    private static final double VERTICAL_AIM_OFFSET = 0.5D;
+
+    private static LivingEntity currentTarget = null;
+
+    private CameraTrackingHandler() {
+    }
+
+    @SubscribeEvent
+    public static void onClientTick(TickEvent.ClientTickEvent event) {
+        if (event.phase != TickEvent.Phase.END) {
+            return;
+        }
+
+        final Minecraft mc = Minecraft.getInstance();
+        final LocalPlayer player = mc.player;
+        final Level level = mc.level;
+
+        if (player == null || level == null) {
+            currentTarget = null;
+            return;
+        }
+
+        if (!KeyMappingHandler.LOCK_ON_KEY.isDown()) {
+            currentTarget = null;
+            return;
+        }
+
+        // Re-acquire only when we don't have a target, or the current one is no longer valid
+        // (dead, out of range, or line of sight broken). This avoids target "flickering".
+        if (currentTarget == null || !isValidTarget(player, level, currentTarget)) {
+            currentTarget = findNearestTarget(player, level);
+        }
+
+        if (currentTarget != null) {
+            applySmoothedRotation(player, currentTarget);
+        }
+    }
+
+    /**
+     * Scans nearby entities and returns the closest valid {@link LivingEntity}, or {@code null}
+     * if nothing in range qualifies.
+     */
+    private static LivingEntity findNearestTarget(LocalPlayer player, Level level) {
+        final Vec3 eyePos = player.getEyePosition(1.0F);
+        final AABB searchBox = player.getBoundingBox().inflate(LOCK_ON_RADIUS);
+
+        final List<LivingEntity> candidates = level.getEntitiesOfClass(
+                LivingEntity.class,
+                searchBox,
+                e -> e != player && e.isAlive() && !e.isSpectator()
+        );
+
+        LivingEntity best = null;
+        double bestDistSq = LOCK_ON_RADIUS * LOCK_ON_RADIUS;
+
+        for (LivingEntity candidate : candidates) {
+            double distSq = eyePos.distanceToSqr(candidate.getEyePosition(1.0F));
+            if (distSq > bestDistSq) {
+                continue;
+            }
+            if (!isWithinFieldOfView(player, candidate)) {
+                continue;
+            }
+            if (!hasLineOfSight(level, player, candidate)) {
+                continue;
+            }
+
+            bestDistSq = distSq;
+            best = candidate;
+        }
+
+        return best;
+    }
+
+    /** Confirms an already-locked target is still alive, in range, and visible. */
+    private static boolean isValidTarget(LocalPlayer player, Level level, LivingEntity target) {
+        if (!target.isAlive() || target.isSpectator()) {
+            return false;
+        }
+        double distSq = player.getEyePosition(1.0F).distanceToSqr(target.getEyePosition(1.0F));
+        if (distSq > LOCK_ON_RADIUS * LOCK_ON_RADIUS) {
+            return false;
+        }
+        return hasLineOfSight(level, player, target);
+    }
+
+    private static boolean isWithinFieldOfView(LocalPlayer player, LivingEntity target) {
+        Vec3 lookVec = player.getViewVector(1.0F).normalize();
+        Vec3 toTarget = target.getEyePosition(1.0F).subtract(player.getEyePosition(1.0F)).normalize();
+        double dot = Mth.clamp(lookVec.dot(toTarget), -1.0D, 1.0D);
+        double angleDeg = Math.toDegrees(Math.acos(dot));
+        return angleDeg <= LOCK_ON_FOV_DEGREES;
+    }
+
+    /** Client-side ray trace (block collisions only) between the player's eyes and the target's center. */
+    private static boolean hasLineOfSight(Level level, LocalPlayer player, LivingEntity target) {
+        Vec3 from = player.getEyePosition(1.0F);
+        Vec3 to = target.getBoundingBox().getCenter();
+
+        ClipContext ctx = new ClipContext(
+                from, to,
+                ClipContext.Block.COLLIDER,
+                ClipContext.Fluid.NONE,
+                player
+        );
+        BlockHitResult result = level.clip(ctx);
+        return result.getType() == HitResult.Type.MISS;
+    }
+
+    /**
+     * Smoothly rotates the player's view toward the target's bounding-box center by lerping
+     * the yaw/pitch delta over multiple ticks instead of snapping instantly.
+     */
+    private static void applySmoothedRotation(LocalPlayer player, LivingEntity target) {
+        Vec3 eyePos = player.getEyePosition(1.0F);
+        AABB box = target.getBoundingBox();
+        Vec3 aimPoint = new Vec3(
+                box.getCenter().x,
+                box.minY + (box.maxY - box.minY) * VERTICAL_AIM_OFFSET,
+                box.getCenter().z
+        );
+
+        Vec3 diff = aimPoint.subtract(eyePos);
+        double horizontalDist = Math.sqrt(diff.x * diff.x + diff.z * diff.z);
+
+        float targetYaw = (float) (Mth.atan2(diff.z, diff.x) * (180D / Math.PI)) - 90.0F;
+        float targetPitch = (float) -(Mth.atan2(diff.y, horizontalDist) * (180D / Math.PI));
+
+        float currentYaw = player.getYRot();
+        float currentPitch = player.getXRot();
+
+        // wrapDegrees normalizes the delta to [-180, 180] so we always rotate the shortest way.
+        float yawDelta = Mth.wrapDegrees(targetYaw - currentYaw);
+        float pitchDelta = Mth.wrapDegrees(targetPitch - currentPitch);
+
+        float newYaw = currentYaw + yawDelta * cameraLerpSpeed;
+        float newPitch = Mth.clamp(currentPitch + pitchDelta * cameraLerpSpeed, -90.0F, 90.0F);
+
+        player.setYRot(newYaw);
+        player.setXRot(newPitch);
+
+        // Sync the "previous tick" rotation fields too, otherwise the renderer will interpolate
+        // from the old values and produce a visible one-frame jitter/snap.
+        player.yRotO = newYaw;
+        player.xRotO = newPitch;
+    }
+
+    /** Exposes the current lock-on target so other handlers (e.g. combat timing) can reuse it. */
+    public static LivingEntity getCurrentTarget() {
+        return currentTarget;
+    }
+
+    /** Allows runtime/config tuning of the camera smoothing speed. */
+    public static void setCameraLerpSpeed(float speed) {
+        cameraLerpSpeed = Mth.clamp(speed, 0.01F, 1.0F);
+    }
+}
